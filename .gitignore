@@ -1,0 +1,33 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# C++ build artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.dll
+
+# Models (auto-downloaded from OpenCV Zoo on first run)
+models/*.onnx
+
+# Runtime & local data
+data/
+*.log
+*.dat
+*.npz
+
+# Environment & IDE
+.env
+.env.local
+.vscode/
+.idea/
+*.pem

@@ -1,0 +1,60 @@
+#Requires -RunAsAdministrator
+$ErrorActionPreference = "Stop"
+
+$Clsid = "{7A3E9C12-4F5B-4D81-9E2A-6C8B1D4E2F90}"
+$ProjectDir = Split-Path -Parent $PSScriptRoot
+$DllSource = Join-Path $ProjectDir "credential_provider\WinFaceCredentialProvider.dll"
+$DllTarget = "$env:SystemRoot\System32\WinFaceCredentialProvider.dll"
+$PythonExe = Join-Path $ProjectDir ".venv\Scripts\pythonw.exe"
+$ServiceScript = Join-Path $ProjectDir "python\face_service.py"
+$TaskName = "WinFaceUnlockService"
+
+Write-Host "=== Cai dat WinFaceUnlock Credential Provider ===" -ForegroundColor Cyan
+
+if (-not (Test-Path $DllSource)) {
+    throw "Khong tim thay $DllSource. Hay chay credential_provider\build.bat truoc."
+}
+if (-not (Test-Path $PythonExe)) {
+    throw "Khong tim thay $PythonExe. Hay kiem tra moi truong .venv."
+}
+
+# 1. Copy DLL to System32
+Write-Host "[1/4] Copy WinFaceCredentialProvider.dll vao System32..."
+Copy-Item -Path $DllSource -Destination $DllTarget -Force
+
+# 2. Register COM CLSID
+Write-Host "[2/4] Dang ky COM CLSID trong Registry..."
+$ClsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
+$InprocKey = "$ClsidKey\InprocServer32"
+New-Item -Path $InprocKey -Force | Out-Null
+Set-ItemProperty -Path $ClsidKey -Name "(Default)" -Value "WinFaceCredentialProvider"
+Set-ItemProperty -Path $InprocKey -Name "(Default)" -Value "WinFaceCredentialProvider.dll"
+Set-ItemProperty -Path $InprocKey -Name "ThreadingModel" -Value "Apartment"
+
+# 3. Register Windows Credential Provider (giu nguyen Password/PIN mac dinh)
+Write-Host "[3/4] Dang ky Windows Credential Provider..."
+$CpKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$Clsid"
+New-Item -Path $CpKey -Force | Out-Null
+Set-ItemProperty -Path $CpKey -Name "(Default)" -Value "WinFaceCredentialProvider"
+
+# 4. Create & start SYSTEM Scheduled Task for background Python face service
+Write-Host "[4/4] Tao va khoi chay Background Service ($TaskName) duoi quyen SYSTEM..."
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*face_service.py*" } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+$Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "`"$ServiceScript`"" -WorkingDirectory $ProjectDir
+$Trigger = New-ScheduledTaskTrigger -AtStartup
+$Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+Start-ScheduledTask -TaskName $TaskName
+
+Write-Host ""
+Write-Host "HOAN TAT CAI DAT!" -ForegroundColor Green
+Write-Host "- Ban co the nhan Win + L de thu man hinh khoa (chon Sign-in options -> Face Unlock)."
+Write-Host "- Mat khau / PIN mac dinh cua Windows van hoat dong binh thuong de du phong."
+Read-Host "Nhan Enter de dong cua so"

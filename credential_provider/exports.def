@@ -1,0 +1,4 @@
+LIBRARY WinFaceCredentialProvider
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
