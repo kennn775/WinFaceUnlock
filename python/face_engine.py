@@ -287,6 +287,7 @@ class FaceEngine2D:
         start = time.monotonic()
         consecutive = 0
         consecutive_spoof = 0
+        consecutive_passive_spoof = 0
         best_score = 0.0
         last_msg = "Không phát hiện khuôn mặt"
         last_face_frame = None
@@ -365,9 +366,25 @@ class FaceEngine2D:
                 # Layer 2: Passive physical check + Optical Flow rigid-plane check
                 passive_ok, passive_msg = check_passive_spoof(frame, face)
                 if not passive_ok:
+                    consecutive_passive_spoof += 1
                     last_msg = passive_msg
+                    if consecutive_passive_spoof >= 6:
+                        abort_msg = f"Phát hiện giả mạo ({passive_msg})! Đã hủy quét ngay lập tức."
+                        emit(abort_msg)
+                        return FaceMatchResult(
+                            matched=False,
+                            score=score,
+                            bbox=bbox,
+                            message=abort_msg,
+                            spoof_suspected=True,
+                            snapshot_bgr=frame.copy(),
+                            fas_real_prob=fas_res.real_prob,
+                            fas_is_real=False,
+                        )
                     time.sleep(0.03)
                     continue
+                else:
+                    consecutive_passive_spoof = 0
 
                 if opt_flow is not None:
                     flow_ok, flow_msg = opt_flow.update(frame, bbox)

@@ -445,16 +445,24 @@ class FaceUnlockService:
 
                 if not res.matched:
                     saved_img = None
-                    if cfg.get("save_intruder_photo", True) and res.snapshot_bgr is not None:
+                    should_save = (
+                        cfg.get("save_intruder_photo", True)
+                        or (res.spoof_suspected and cfg.get("email_alert_enabled", False))
+                    )
+                    if should_save and res.snapshot_bgr is not None:
                         prefix = "spoof" if res.spoof_suspected else "failed"
                         saved_img = save_intruder_snapshot(res.snapshot_bgr, res.message, prefix=prefix)
 
+                    email_note = ""
                     if res.spoof_suspected:
                         write_audit(
                             f"SPOOF_DETECTED cmd={cmd} score={res.score:.3f} "
                             f"fas_real={res.fas_real_prob:.3f} msg={res.message}"
                         )
-                        send_security_alert_async(reason=res.message, image_path=saved_img)
+                        # Send email alert IMMEDIATELY on every spoof detection (do NOT wait for lockout)
+                        if cfg.get("email_alert_enabled", False):
+                            send_security_alert_async(reason=res.message, image_path=saved_img)
+                            email_note = " (Đã gửi cảnh báo Email)"
 
                     if cmd == "SCAN":
                         self.failed_attempts += 1
@@ -472,7 +480,7 @@ class FaceUnlockService:
                                 f"FAIL\tĐã tạm khóa Face Unlock {lock_sec}s do thử sai {max_fail} lần. "
                                 "Hãy dùng mật khẩu."
                             )
-                    return f"FAIL\t{res.message}"
+                    return f"FAIL\t{res.message}{email_note}"
 
                 # Matched! Reset failure counter
                 if cmd == "SCAN":
