@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config import AUDIT_LOG_FILE, INTRUDER_DIR, LOG_FILE, PIPE_NAME, ensure_dirs
 from cred_store import load_config, load_credentials
+from email_alert import send_security_alert_async
 from face_engine import FaceEngine2D
 
 # Win32 Constants
@@ -224,16 +225,16 @@ def write_audit(event: str) -> None:
         pass
 
 
-def save_intruder_snapshot(frame_bgr, reason: str) -> Optional[Path]:
+def save_intruder_snapshot(frame_bgr, reason: str, prefix: str = "failed") -> Optional[Path]:
     if frame_bgr is None:
         return None
     try:
         ensure_dirs()
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = INTRUDER_DIR / f"failed_{ts}.jpg"
+        out_path = INTRUDER_DIR / f"{prefix}_{ts}.jpg"
         cv2.imwrite(str(out_path), frame_bgr)
         # Keep only the latest 30 snapshots to avoid filling disk
-        snaps = sorted(INTRUDER_DIR.glob("failed_*.jpg"))
+        snaps = sorted(INTRUDER_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
         for old in snaps[:-30]:
             try:
                 old.unlink()
@@ -367,6 +368,7 @@ class FaceUnlockService:
                     timeout_sec=float(cfg.get("scan_timeout_sec", 12.0)),
                     required_consecutive=int(cfg.get("required_consecutive_matches", 2)),
                     security_level=sec_level,
+                    fas_threshold=float(cfg.get("fas_threshold", 0.65)),
                     progress_cb=send_progress,
                 )
                 self.logger.info(
@@ -380,15 +382,24 @@ class FaceUnlockService:
                 )
 
                 if not res.matched:
+                    saved_img = None
+                    if cfg.get("save_intruder_photo", True) and res.snapshot_bgr is not None:
+                        prefix = "spoof" if res.spoof_suspected else "failed"
+                        saved_img = save_intruder_snapshot(res.snapshot_bgr, res.message, prefix=prefix)
+
+                    if res.spoof_suspected:
+                        write_audit(
+                            f"SPOOF_DETECTED cmd={cmd} score={res.score:.3f} "
+                            f"fas_real={res.fas_real_prob:.3f} msg={res.message}"
+                        )
+                        send_security_alert_async(reason=res.message, image_path=saved_img)
+
                     if cmd == "SCAN":
                         self.failed_attempts += 1
                         write_audit(
                             f"UNLOCK_FAILED attempt={self.failed_attempts} "
                             f"score={res.score:.3f} spoof={res.spoof_suspected} msg={res.message}"
                         )
-                        if cfg.get("save_intruder_photo", True) and res.snapshot_bgr is not None:
-                            save_intruder_snapshot(res.snapshot_bgr, res.message)
-
                         max_fail = int(cfg.get("max_failed_attempts", 5))
                         lock_sec = int(cfg.get("lockout_seconds", 60))
                         if self.failed_attempts >= max_fail:

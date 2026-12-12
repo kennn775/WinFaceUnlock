@@ -53,11 +53,13 @@ $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
-# 5. Harden ACL on credentials.dat (SYSTEM and Administrators only)
-$CredPath = Join-Path $env:ProgramData "WinFaceUnlock\credentials.dat"
-if (Test-Path $CredPath) {
-    Write-Host "[5/5] Khoa quyen truy cap file mat khau DPAPI (chi SYSTEM & Administrators)..."
-    icacls $CredPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
+# 5. Harden ACL on DPAPI secret files (SYSTEM and Administrators only)
+foreach ($SecretName in @("credentials.dat", "email_secret.dat")) {
+    $SecretPath = Join-Path $env:ProgramData "WinFaceUnlock\$SecretName"
+    if (Test-Path $SecretPath) {
+        Write-Host "[5/5] Khoa quyen truy cap $SecretName (chi SYSTEM & Administrators)..."
+        icacls $SecretPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
+    }
 }
 
 Write-Host ""

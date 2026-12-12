@@ -11,7 +11,7 @@ import ctypes.wintypes as wintypes
 import json
 from typing import Any, Dict, Optional
 
-from config import CONFIG_FILE, CRED_FILE, DEFAULT_CONFIG, ensure_dirs
+from config import CONFIG_FILE, CRED_FILE, DEFAULT_CONFIG, EMAIL_CRED_FILE, ensure_dirs
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 CRYPTPROTECT_LOCAL_MACHINE = 0x04
@@ -153,3 +153,32 @@ def has_credentials() -> bool:
 def clear_credentials() -> None:
     if CRED_FILE.exists():
         CRED_FILE.unlink()
+
+
+def save_email_password(app_password: str) -> None:
+    """Encrypt and save SMTP App Password using Windows DPAPI (LocalMachine)."""
+    ensure_dirs()
+    encrypted = dpapi_encrypt(app_password.encode("utf-8"))
+    EMAIL_CRED_FILE.write_bytes(encrypted)
+
+
+def load_email_password() -> Optional[str]:
+    if not EMAIL_CRED_FILE.exists():
+        return None
+    encrypted = EMAIL_CRED_FILE.read_bytes()
+    if not encrypted:
+        return None
+    return dpapi_decrypt(encrypted).decode("utf-8")
+
+
+def has_email_password() -> bool:
+    try:
+        pwd = load_email_password()
+        return bool(pwd)
+    except Exception:
+        return False
+
+
+def clear_email_password() -> None:
+    if EMAIL_CRED_FILE.exists():
+        EMAIL_CRED_FILE.unlink()
