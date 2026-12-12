@@ -904,9 +904,16 @@ class WinFaceUnlockApp(tk.Tk):
 
     def _clear_creds(self) -> None:
         if messagebox.askyesno("Xác nhận", "Xóa thông tin đăng nhập đã lưu?"):
-            clear_credentials()
-            self.cred_status_var.set("Chưa lưu mật khẩu đăng nhập.")
-            self.status_var.set("Đã xóa thông tin đăng nhập.")
+            try:
+                clear_credentials()
+                self.cred_status_var.set("Chưa lưu mật khẩu đăng nhập.")
+                self.status_var.set("Đã xóa thông tin đăng nhập.")
+            except PermissionError:
+                messagebox.showerror(
+                    "Cần quyền Administrator",
+                    "File mật khẩu đang được khóa bảo vệ (chỉ SYSTEM & Admin).\n"
+                    "Hãy đóng app và mở lại bằng start_gui.bat (chọn Yes khi UAC hỏi).",
+                )
 
     def _save_settings(self) -> None:
         self.cfg["security_level"] = self._sec_map.get(self.sec_level_var.get(), "high")
@@ -916,7 +923,15 @@ class WinFaceUnlockApp(tk.Tk):
         self.cfg["scan_timeout_sec"] = float(self.timeout_var.get())
         self.cfg["enabled"] = bool(self.enabled_var.get())
         self.cfg["save_intruder_photo"] = bool(self.intruder_var.get())
-        save_config(self.cfg)
+        try:
+            save_config(self.cfg)
+        except PermissionError:
+            messagebox.showerror(
+                "Cần quyền Administrator",
+                "Không có quyền ghi config.json trong C:\\ProgramData\\WinFaceUnlock.\n"
+                "Hãy mở lại ứng dụng bằng start_gui.bat với quyền Administrator.",
+            )
+            return
         if self.engine is not None:
             self.engine.cosine_threshold = self.cfg["cosine_threshold"]
             self.engine.fas.real_threshold = self.cfg["fas_threshold"]
@@ -930,18 +945,39 @@ class WinFaceUnlockApp(tk.Tk):
         self.cfg["max_failed_attempts"] = int(self.max_fail_var.get())
         self.cfg["auto_lock_enabled"] = bool(self.auto_lock_var.get())
         self.cfg["auto_lock_absence_sec"] = int(self.absence_sec_var.get())
-        save_config(self.cfg)
+        try:
+            save_config(self.cfg)
+        except PermissionError:
+            messagebox.showerror(
+                "Cần quyền Administrator",
+                "Hãy mở lại ứng dụng bằng start_gui.bat với quyền Administrator để lưu cài đặt.",
+            )
+            return
         self.status_var.set(
             f"Đã lưu cài đặt nâng cao (Khóa sau {self.cfg['max_failed_attempts']} lần sai, Auto-Lock: {'BẬT' if self.cfg['auto_lock_enabled'] else 'TẮT'})."
         )
 
-    def _save_email_cfg(self) -> None:
+    def _save_email_cfg(self) -> bool:
+        try:
+            port = int(self.smtp_port_var.get())
+        except Exception:
+            messagebox.showerror("Lỗi cổng SMTP", "SMTP Port phải là số nguyên (ví dụ: 587 hoặc 465).")
+            return False
+
         self.cfg["email_alert_enabled"] = bool(self.email_enabled_var.get())
         self.cfg["smtp_host"] = self.smtp_host_var.get().strip() or "smtp.gmail.com"
-        self.cfg["smtp_port"] = int(self.smtp_port_var.get())
+        self.cfg["smtp_port"] = port
         self.cfg["sender_email"] = self.sender_email_var.get().strip()
         self.cfg["recipient_email"] = self.recipient_email_var.get().strip()
-        save_config(self.cfg)
+        try:
+            save_config(self.cfg)
+        except PermissionError:
+            messagebox.showerror(
+                "Cần quyền Administrator",
+                "Không có quyền ghi cấu hình Email.\n"
+                "Hãy đóng app và mở lại bằng start_gui.bat (chọn Yes khi UAC hỏi).",
+            )
+            return False
 
         pwd = self.email_pass_var.get().strip()
         if pwd:
@@ -949,18 +985,33 @@ class WinFaceUnlockApp(tk.Tk):
                 save_email_password(pwd)
                 self.email_pass_var.set("")
                 self.email_pwd_status.set("Đã lưu App Password mã hóa DPAPI.")
+            except PermissionError:
+                messagebox.showerror(
+                    "Cần quyền Administrator",
+                    "Không có quyền ghi file mật khẩu Email.\n"
+                    "Hãy đóng app và mở lại bằng start_gui.bat (chọn Yes khi UAC hỏi).",
+                )
+                return False
             except Exception as exc:
                 messagebox.showerror("Lỗi DPAPI", f"Không thể mã hóa mật khẩu Email: {exc}")
-                return
+                return False
         self.status_var.set("Đã lưu cấu hình cảnh báo Email.")
+        return True
 
     def _clear_email_pwd(self) -> None:
-        clear_email_password()
-        self.email_pwd_status.set("Chưa lưu App Password.")
-        self.status_var.set("Đã xóa mật khẩu ứng dụng Email.")
+        try:
+            clear_email_password()
+            self.email_pwd_status.set("Chưa lưu App Password.")
+            self.status_var.set("Đã xóa mật khẩu ứng dụng Email.")
+        except PermissionError:
+            messagebox.showerror(
+                "Cần quyền Administrator",
+                "Hãy đóng app và mở lại bằng start_gui.bat với quyền Administrator để xóa mật khẩu.",
+            )
 
     def _test_email(self) -> None:
-        self._save_email_cfg()
+        if not self._save_email_cfg():
+            return
         self.status_var.set("Đang gửi Email thử nghiệm...")
 
         def _worker():
