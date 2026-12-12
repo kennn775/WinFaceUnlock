@@ -11,6 +11,7 @@ import datetime
 import logging
 import smtplib
 import socket
+import ssl
 import threading
 from email.message import EmailMessage
 from pathlib import Path
@@ -19,6 +20,41 @@ from typing import Optional, Tuple
 from cred_store import load_config, load_email_password
 
 logger = logging.getLogger("WinFaceService")
+
+
+def _authenticate(server: smtplib.SMTP, sender: str, password: str) -> None:
+    """
+    Authenticate cleanly using AUTH PLAIN when advertised.
+    Avoids Python smtplib's fallback loop (PLAIN -> LOGIN on a closed Gmail socket)
+    which masks 535 BadCredentials as 'Connection unexpectedly closed'.
+    """
+    auth_str = server.esmtp_features.get("auth", "").upper()
+    if "PLAIN" in auth_str:
+        server.auth("PLAIN", lambda challenge=None: f"\0{sender}\0{password}", initial_response_ok=True)
+    else:
+        server.login(sender, password)
+
+
+def _send_via_smtp(
+    smtp_host: str,
+    smtp_port: int,
+    sender: str,
+    password: str,
+    msg: EmailMessage,
+) -> None:
+    ctx = ssl.create_default_context()
+    if smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20, context=ctx) as server:
+            server.ehlo()
+            _authenticate(server, sender, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+            server.ehlo()
+            server.starttls(context=ctx)
+            server.ehlo()
+            _authenticate(server, sender, password)
+            server.send_message(msg)
 
 
 def send_security_alert_email(
@@ -46,6 +82,10 @@ def send_security_alert_email(
 
     if not app_password:
         return False, "Chưa lưu Mật khẩu ứng dụng (App Password) cho Email."
+
+    # Gmail App Passwords are often copied with spaces ("xxxx xxxx xxxx xxxx"); strip whitespace
+    if "gmail.com" in smtp_host.lower():
+        app_password = "".join(app_password.split())
 
     pc_name = socket.gethostname()
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -88,18 +128,34 @@ def send_security_alert_email(
             logger.warning("Failed to attach image %s: %s", image_path, exc)
 
     try:
-        if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
-                server.login(sender, app_password)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(sender, app_password)
-                server.send_message(msg)
+        _send_via_smtp(smtp_host, smtp_port, sender, app_password, msg)
         return True, f"Đã gửi email cảnh báo tới {recipient}."
+    except smtplib.SMTPAuthenticationError:
+        return (
+            False,
+            "Sai Email hoặc App Password (Gmail từ chối đăng nhập). "
+            "Hãy kiểm tra lại Mật khẩu ứng dụng 16 ký tự của tài khoản Google.",
+        )
+    except (smtplib.SMTPServerDisconnected, OSError) as first_exc:
+        # Automatic fallback between 587 (STARTTLS) and 465 (SMTP_SSL) for Gmail
+        alt_port = 465 if smtp_port == 587 else (587 if smtp_port == 465 else None)
+        if alt_port is not None:
+            try:
+                _send_via_smtp(smtp_host, alt_port, sender, app_password, msg)
+                return True, f"Đã gửi email cảnh báo tới {recipient} (qua cổng dự phòng {alt_port})."
+            except smtplib.SMTPAuthenticationError:
+                return (
+                    False,
+                    "Sai Email hoặc App Password (Gmail từ chối đăng nhập). "
+                    "Hãy kiểm tra lại Mật khẩu ứng dụng 16 ký tự của tài khoản Google.",
+                )
+            except Exception as second_exc:
+                return (
+                    False,
+                    f"Lỗi kết nối SMTP trên cả cổng {smtp_port} ({first_exc}) và {alt_port} ({second_exc}). "
+                    "Kiểm tra tường lửa / phần mềm diệt virus hoặc mạng.",
+                )
+        return False, f"Lỗi kết nối SMTP: {first_exc}"
     except Exception as exc:
         return False, f"Lỗi gửi Email SMTP: {exc}"
 
