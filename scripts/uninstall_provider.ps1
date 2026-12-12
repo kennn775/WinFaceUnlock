@@ -4,15 +4,18 @@ $ErrorActionPreference = "Continue"
 $Clsid = "{7A3E9C12-4F5B-4D81-9E2A-6C8B1D4E2F90}"
 $DllTarget = "$env:SystemRoot\System32\WinFaceCredentialProvider.dll"
 $TaskName = "WinFaceUnlockService"
+$GuardTaskName = "WinFacePresenceGuard"
 
 Write-Host "=== Go bo WinFaceUnlock Credential Provider ===" -ForegroundColor Yellow
 
-# 1. Stop & remove Scheduled Task
-Write-Host "[1/3] Dung va xoa Background Service ($TaskName)..."
+# 1. Stop & remove Scheduled Tasks
+Write-Host "[1/3] Dung va xoa Background Service ($TaskName) & Presence Guard ($GuardTaskName)..."
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Stop-ScheduledTask -TaskName $GuardTaskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $GuardTaskName -Confirm:$false -ErrorAction SilentlyContinue
 
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*face_service.py*" } | ForEach-Object {
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*face_service.py*" -or $_.CommandLine -like "*presence_guard.py*" } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 

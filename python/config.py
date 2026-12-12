@@ -14,6 +14,8 @@ DATA_DIR = PROGRAM_DATA / APP_NAME
 
 CONFIG_FILE = DATA_DIR / "config.json"
 EMBEDDINGS_FILE = DATA_DIR / "faces.npz"
+EMBEDDINGS_SIG_FILE = DATA_DIR / "faces.npz.sig"
+INTEGRITY_KEY_FILE = DATA_DIR / "integrity.key"
 CRED_FILE = DATA_DIR / "credentials.dat"
 EMAIL_CRED_FILE = DATA_DIR / "email_secret.dat"
 LOG_FILE = DATA_DIR / "service.log"
@@ -60,6 +62,12 @@ DEFAULT_CONFIG = {
     "max_failed_attempts": 5,
     "lockout_seconds": 60,
     "save_intruder_photo": True,
+    "verify_logonui_caller": True,
+    "optical_flow_antispoof": True,
+    # Auto-lock when user leaves the desk (runs in user session via presence_guard.py)
+    "auto_lock_enabled": False,
+    "auto_lock_absence_sec": 60,
+    "auto_lock_check_interval_sec": 5,
     # Email alert settings (SMTP password stored encrypted in EMAIL_CRED_FILE via DPAPI)
     "email_alert_enabled": False,
     "smtp_host": "smtp.gmail.com",

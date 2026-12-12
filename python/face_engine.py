@@ -23,9 +23,11 @@ from config import (
     YUNET_URL,
     ensure_dirs,
 )
+from cred_store import sign_embeddings_file, verify_embeddings_integrity
 from liveness import (
     ActiveLivenessSession,
     MiniFASNetEnsemble,
+    OpticalFlowAntiSpoof,
     check_passive_spoof,
     compute_eye_openness,
     compute_pose_metrics,
@@ -85,10 +87,18 @@ class FaceEngine2D:
         )
         self.fas = MiniFASNetEnsemble(real_threshold=float(fas_threshold))
         self.embeddings: np.ndarray = np.empty((0, 128), dtype=np.float32)
-        self.reload_embeddings()
+        self.integrity_ok: bool = True
+        self.integrity_message: str = ""
+        self.reload_embeddings(auto_sign_if_missing=True)
 
-    def reload_embeddings(self) -> int:
+    def reload_embeddings(self, auto_sign_if_missing: bool = False) -> int:
         ensure_dirs()
+        self.integrity_ok, self.integrity_message = verify_embeddings_integrity(
+            auto_sign_if_missing=auto_sign_if_missing
+        )
+        if not self.integrity_ok:
+            self.embeddings = np.empty((0, 128), dtype=np.float32)
+            return 0
         if EMBEDDINGS_FILE.exists():
             try:
                 data = np.load(str(EMBEDDINGS_FILE))
@@ -104,11 +114,16 @@ class FaceEngine2D:
     def save_embeddings(self) -> None:
         ensure_dirs()
         np.savez_compressed(str(EMBEDDINGS_FILE), embeddings=self.embeddings)
+        sign_embeddings_file()
+        self.integrity_ok = True
+        self.integrity_message = "Toàn vẹn dữ liệu khuôn mặt hợp lệ (HMAC-SHA256)."
 
     def clear_embeddings(self) -> None:
         self.embeddings = np.empty((0, 128), dtype=np.float32)
         if EMBEDDINGS_FILE.exists():
             EMBEDDINGS_FILE.unlink()
+        sign_embeddings_file()
+        self.integrity_ok = True
 
     def enrolled_count(self) -> int:
         return int(self.embeddings.shape[0])
@@ -216,15 +231,24 @@ class FaceEngine2D:
         required_consecutive: int = 2,
         security_level: str = "high",
         fas_threshold: float = 0.65,
+        use_optical_flow: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> FaceMatchResult:
         """
         Open the 2D webcam and authenticate according to `security_level`:
           - "basic"  : 2D face match only
-          - "high"   : AI MiniFASNet Anti-Spoof (immediate abort on spoof) + Eye Blink + 3D Head-Turn
+          - "high"   : AI MiniFASNet Anti-Spoof + Optical Flow Rigid-Plane Check + Eye Blink + 3D Head-Turn
           - "strict" : "high" with stricter AI/cosine thresholds and tighter liveness
         """
-        self.reload_embeddings()
+        self.reload_embeddings(auto_sign_if_missing=False)
+        if not self.integrity_ok:
+            return FaceMatchResult(
+                matched=False,
+                score=0.0,
+                bbox=None,
+                message=self.integrity_message,
+                spoof_suspected=True,
+            )
         if self.enrolled_count() == 0:
             return FaceMatchResult(False, 0.0, None, "Chưa có dữ liệu khuôn mặt đã đăng ký")
 
@@ -247,6 +271,11 @@ class FaceEngine2D:
         spoof_abort_frames = 3 if strict_mode else 4
 
         liveness = ActiveLivenessSession(strict=strict_mode) if use_liveness else None
+        opt_flow = (
+            OpticalFlowAntiSpoof(strict=strict_mode)
+            if (use_liveness and use_optical_flow)
+            else None
+        )
         last_sent_prompt = ""
 
         def emit(msg: str) -> None:
@@ -333,12 +362,27 @@ class FaceEngine2D:
                 else:
                     consecutive_spoof = 0
 
-                # Layer 2: Passive physical check
+                # Layer 2: Passive physical check + Optical Flow rigid-plane check
                 passive_ok, passive_msg = check_passive_spoof(frame, face)
                 if not passive_ok:
                     last_msg = passive_msg
                     time.sleep(0.03)
                     continue
+
+                if opt_flow is not None:
+                    flow_ok, flow_msg = opt_flow.update(frame, bbox)
+                    if not flow_ok:
+                        emit(flow_msg)
+                        return FaceMatchResult(
+                            matched=False,
+                            score=score,
+                            bbox=bbox,
+                            message=flow_msg,
+                            spoof_suspected=True,
+                            snapshot_bgr=frame.copy(),
+                            fas_real_prob=fas_res.real_prob,
+                            fas_is_real=False,
+                        )
 
                 # Layer 3: Active Eye-Blink + Randomized 3D Head-Turn Liveness
                 pose = compute_pose_metrics(frame, face)

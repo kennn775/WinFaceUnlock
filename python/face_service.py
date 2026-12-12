@@ -32,6 +32,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import datetime
 import logging
+import os
 import signal
 import sys
 import threading
@@ -60,6 +61,10 @@ SDDL_REVISION_1 = 1
 TOKEN_QUERY = 0x0008
 TOKEN_USER_CLASS = 1
 SYSTEM_SID = "S-1-5-18"
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+EXPECTED_LOGONUI_PATH = os.path.normcase(
+    os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "LogonUI.exe")
+)
 
 # Allow SYSTEM (LogonUI), Built-in Administrators, and Authenticated Users (for PING/STATUS/TEST_SCAN)
 PIPE_SDDL = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
@@ -171,6 +176,43 @@ _kernel32.CloseHandle.restype = wintypes.BOOL
 
 _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
 _kernel32.LocalFree.restype = wintypes.HLOCAL
+
+_kernel32.GetNamedPipeClientProcessId.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(wintypes.ULONG),
+]
+_kernel32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+
+def get_pipe_client_exe(pipe_handle: int) -> Optional[str]:
+    """Resolve full executable path of the process connected to the Named Pipe."""
+    pid = wintypes.ULONG(0)
+    if not _kernel32.GetNamedPipeClientProcessId(pipe_handle, ctypes.byref(pid)):
+        return None
+    if pid.value == 0:
+        return None
+    h_proc = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h_proc:
+        return None
+    try:
+        buf_len = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if not _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return None
+        return buf.value
+    finally:
+        _kernel32.CloseHandle(h_proc)
 
 
 def get_pipe_client_sid(pipe_handle: int) -> Optional[str]:
@@ -313,17 +355,23 @@ class FaceUnlockService:
         self,
         cmd: str,
         client_sid: Optional[str],
+        client_exe: Optional[str],
         send_progress: Callable[[str], None],
     ) -> str:
         cmd = cmd.strip().upper()
-        self.logger.info("Received command: %s (client_sid=%s)", cmd, client_sid)
+        self.logger.info(
+            "Received command: %s (client_sid=%s, client_exe=%s)",
+            cmd,
+            client_sid,
+            client_exe,
+        )
 
         if cmd == "PING":
             return "PONG"
 
         if cmd == "STATUS":
             cfg = load_config()
-            self.engine.reload_embeddings()
+            self.engine.reload_embeddings(auto_sign_if_missing=False)
             creds = None
             try:
                 creds = load_credentials()
@@ -334,20 +382,34 @@ class FaceUnlockService:
             has_c = "1" if creds else "0"
             user = creds["username"] if creds else ""
             sec_level = str(cfg.get("security_level", "high"))
-            return f"STATUS\t{enabled}\t{count}\t{has_c}\t{user}\t{sec_level}"
+            integrity = "1" if self.engine.integrity_ok else "0"
+            return f"STATUS\t{enabled}\t{count}\t{has_c}\t{user}\t{sec_level}\t{integrity}"
 
         if cmd in ("SCAN", "TEST_SCAN"):
-            # Security Gate 1: Only NT AUTHORITY\SYSTEM (LogonUI.exe) may call SCAN
-            if cmd == "SCAN" and client_sid != SYSTEM_SID:
-                msg = (
-                    f"UNAUTHORIZED_SCAN blocked from client_sid={client_sid} "
-                    "(expected SYSTEM S-1-5-18)"
+            cfg = load_config()
+            # Security Gate 1: Only NT AUTHORITY\SYSTEM AND LogonUI.exe may call SCAN
+            if cmd == "SCAN":
+                sid_ok = client_sid == SYSTEM_SID
+                exe_ok = (
+                    not cfg.get("verify_logonui_caller", True)
+                    or (
+                        client_exe is not None
+                        and os.path.normcase(client_exe) == EXPECTED_LOGONUI_PATH
+                    )
                 )
-                self.logger.warning(msg)
-                write_audit(msg)
-                return "FAIL\tTừ chối truy cập: lệnh SCAN chỉ dành cho tiến trình hệ thống Windows"
+                if not (sid_ok and exe_ok):
+                    msg = (
+                        f"UNAUTHORIZED_SCAN blocked from sid={client_sid} exe={client_exe} "
+                        f"(expected SYSTEM + {EXPECTED_LOGONUI_PATH})"
+                    )
+                    self.logger.warning(msg)
+                    write_audit(msg)
+                    send_security_alert_async(
+                        reason=f"Phát hiện tiến trình lạ ({client_exe}) cố gắng yêu cầu mở khóa qua Named Pipe!"
+                    )
+                    return "FAIL\tTừ chối truy cập: lệnh SCAN chỉ chấp nhận từ Windows LogonUI.exe"
 
-            # Security Gate 2: Brute-force Lockout check
+            # Security Gate 2: Brute-force Lockout check (5 failed attempts)
             now = time.monotonic()
             if cmd == "SCAN" and now < self.lockout_until:
                 remain = int(self.lockout_until - now) + 1
@@ -356,7 +418,6 @@ class FaceUnlockService:
             if not self.scan_lock.acquire(blocking=False):
                 return "FAIL\tĐang có một phiên quét khuôn mặt khác đang chạy"
             try:
-                cfg = load_config()
                 if not cfg.get("enabled", True) and cmd == "SCAN":
                     return "FAIL\tTính năng mở khóa khuôn mặt đang tắt"
 
@@ -369,6 +430,7 @@ class FaceUnlockService:
                     required_consecutive=int(cfg.get("required_consecutive_matches", 2)),
                     security_level=sec_level,
                     fas_threshold=float(cfg.get("fas_threshold", 0.65)),
+                    use_optical_flow=bool(cfg.get("optical_flow_antispoof", True)),
                     progress_cb=send_progress,
                 )
                 self.logger.info(
@@ -446,12 +508,15 @@ class FaceUnlockService:
             )
             if ok and bytes_read.value > 0:
                 client_sid = get_pipe_client_sid(handle)
+                client_exe = get_pipe_client_exe(handle)
                 request = buf.raw[: bytes_read.value].decode("utf-8", errors="ignore")
 
                 def send_progress(msg: str) -> None:
                     self._send_line(handle, f"PROGRESS\t{msg}")
 
-                response = self._handle_command(request, client_sid, send_progress)
+                response = self._handle_command(
+                    request, client_sid, client_exe, send_progress
+                )
                 self._send_line(handle, response)
         except Exception:
             self.logger.exception("Error serving pipe client")

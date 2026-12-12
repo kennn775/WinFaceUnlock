@@ -305,6 +305,97 @@ def check_passive_spoof(
     return True, "OK"
 
 
+class OpticalFlowAntiSpoof:
+    """
+    Separates foreground face motion from surrounding border/background motion
+    using Farneback Optical Flow on downscaled 160x120 frames (~1.5 ms on CPU).
+
+    - Real 3D human turning head: face moves while background stays stationary.
+    - Attacker holding/moving a phone or printed photo: face AND surrounding
+      bezel/frame region move together in the same direction and speed (rigid plane).
+    """
+
+    def __init__(self, strict: bool = False) -> None:
+        self.prev_gray: Optional[np.ndarray] = None
+        self.rigid_hits = 0
+        self.abort_hits = 4 if strict else 5
+
+    def update(
+        self,
+        frame_bgr: np.ndarray,
+        bbox_xywh: Tuple[int, int, int, int],
+    ) -> Tuple[bool, str]:
+        """
+        Analyze current frame against previous frame.
+        Returns (is_ok, message). is_ok=False means rigid-plane spoof confirmed.
+        """
+        fh, fw = frame_bgr.shape[:2]
+        tw, th = 160, 120
+        gray = cv2.cvtColor(
+            cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2GRAY,
+        )
+
+        if self.prev_gray is None:
+            self.prev_gray = gray
+            return True, "OK"
+
+        flow = cv2.calcOpticalFlowFarneback(
+            self.prev_gray, gray, None, 0.5, 2, 11, 2, 5, 1.1, 0
+        )
+        self.prev_gray = gray
+
+        sx = tw / float(max(1, fw))
+        sy = th / float(max(1, fh))
+        x, y, w, h = bbox_xywh
+        fx1 = max(0, int(x * sx))
+        fy1 = max(0, int(y * sy))
+        fx2 = min(tw, int((x + w) * sx))
+        fy2 = min(th, int((y + h) * sy))
+
+        if fx2 - fx1 < 10 or fy2 - fy1 < 10:
+            return True, "OK"
+
+        # Surrounding ring region (expanded 0.5x around face, excluding face itself)
+        ox1 = max(0, int((x - 0.5 * w) * sx))
+        oy1 = max(0, int((y - 0.4 * h) * sy))
+        ox2 = min(tw, int((x + 1.5 * w) * sx))
+        oy2 = min(th, int((y + 1.4 * h) * sy))
+
+        face_flow = flow[fy1:fy2, fx1:fx2]
+        f_vec = np.mean(face_flow.reshape(-1, 2), axis=0)
+        f_mag = float(np.hypot(f_vec[0], f_vec[1]))
+
+        # Only check rigid-plane coupling when there is noticeable motion
+        if f_mag < 1.2:
+            self.rigid_hits = max(0, self.rigid_hits - 1)
+            return True, "OK"
+
+        ring_mask = np.zeros((th, tw), dtype=bool)
+        ring_mask[oy1:oy2, ox1:ox2] = True
+        ring_mask[fy1:fy2, fx1:fx2] = False
+        if not np.any(ring_mask):
+            return True, "OK"
+
+        b_vec = np.mean(flow[ring_mask], axis=0)
+        b_mag = float(np.hypot(b_vec[0], b_vec[1]))
+
+        cos_dir = float(np.dot(f_vec, b_vec) / (f_mag * b_mag + 1e-5))
+        speed_ratio = b_mag / (f_mag + 1e-5)
+
+        if cos_dir >= 0.82 and speed_ratio >= 0.58:
+            self.rigid_hits += 1
+            if self.rigid_hits >= self.abort_hits:
+                return (
+                    False,
+                    "Phát hiện chuyển động mặt phẳng cứng (điện thoại/ảnh di chuyển)! Đã hủy quét.",
+                )
+        else:
+            self.rigid_hits = max(0, self.rigid_hits - 1)
+
+        return True, "OK"
+
+
 class ActiveLivenessSession:
     """
     2-stage Active Liveness Challenge (NO mouth-open challenge):

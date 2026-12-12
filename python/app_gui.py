@@ -229,11 +229,14 @@ class WinFaceUnlockApp(tk.Tk):
         notebook.grid(row=0, column=1, sticky="nsew")
 
         tab_main = ttk.Frame(notebook)
+        tab_adv = ttk.Frame(notebook)
         tab_email = ttk.Frame(notebook)
         notebook.add(tab_main, text="  Bảo mật & Lock Screen  ")
+        notebook.add(tab_adv, text="  Nâng cao & Auto-Lock  ")
         notebook.add(tab_email, text="  Cảnh báo Email  ")
 
         self._build_main_tab(tab_main)
+        self._build_advanced_tab(tab_adv)
         self._build_email_tab(tab_email)
 
         # Bottom Status Bar
@@ -509,6 +512,129 @@ class WinFaceUnlockApp(tk.Tk):
             command=self._test_service_scan,
         ).pack(fill="x", pady=(2, 0))
 
+    def _build_advanced_tab(self, parent: ttk.Frame) -> None:
+        card1 = ttk.Frame(parent, style="Card.TFrame", padding=14)
+        card1.pack(fill="x", pady=(6, 10))
+        ttk.Label(
+            card1,
+            text="Bảo mật hệ thống & Chống giả mạo sâu",
+            style="CardTitle.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.integrity_var = tk.StringVar(value="Toàn vẹn dữ liệu khuôn mặt (HMAC-SHA256): Đang kiểm tra...")
+        ttk.Label(
+            card1, textvariable=self.integrity_var, style="Muted.TLabel", wraplength=360
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.opt_flow_var = tk.BooleanVar(
+            value=bool(self.cfg.get("optical_flow_antispoof", True))
+        )
+        tk.Checkbutton(
+            card1,
+            text="Optical Flow: Phân tách chuyển động mặt & hậu cảnh (chặn cầm điện thoại)",
+            variable=self.opt_flow_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            wraplength=340,
+            justify="left",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.verify_logonui_var = tk.BooleanVar(
+            value=bool(self.cfg.get("verify_logonui_caller", True))
+        )
+        tk.Checkbutton(
+            card1,
+            text="Chỉ chấp nhận tiến trình C:\\Windows\\System32\\LogonUI.exe gọi mở khóa",
+            variable=self.verify_logonui_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            wraplength=340,
+            justify="left",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(0, 8))
+
+        row_lock = ttk.Frame(card1, style="Card.TFrame")
+        row_lock.pack(fill="x", pady=(0, 4))
+        ttk.Label(
+            row_lock, text="Khóa tạm thời 60s sau số lần sai/giả mạo:", style="Card.TLabel"
+        ).pack(side="left", padx=(0, 8))
+        self.max_fail_var = tk.IntVar(value=int(self.cfg.get("max_failed_attempts", 5)))
+        tk.Spinbox(
+            row_lock,
+            from_=2,
+            to=15,
+            textvariable=self.max_fail_var,
+            width=4,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            buttonbackground=BG_INPUT,
+            relief="flat",
+        ).pack(side="left")
+
+        card2 = ttk.Frame(parent, style="Card.TFrame", padding=14)
+        card2.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            card2,
+            text="Tự động khóa Windows khi rời khỏi bàn (Presence Guard)",
+            style="CardTitle.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            card2,
+            text="Kiểm tra nhanh mỗi 5 giây (tự bỏ qua nếu webcam đang dùng cho Zoom/Meet). Nếu không thấy mặt bạn quá thời gian đặt trước, máy sẽ tự khóa.",
+            style="Muted.TLabel",
+            wraplength=360,
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.auto_lock_var = tk.BooleanVar(
+            value=bool(self.cfg.get("auto_lock_enabled", False))
+        )
+        tk.Checkbutton(
+            card2,
+            text="Bật tự động khóa máy khi rời khỏi bàn",
+            variable=self.auto_lock_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        row_abs = ttk.Frame(card2, style="Card.TFrame")
+        row_abs.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            row_abs, text="Tự khóa sau khi vắng mặt (giây):", style="Card.TLabel"
+        ).pack(side="left", padx=(0, 8))
+        self.absence_sec_var = tk.IntVar(
+            value=int(self.cfg.get("auto_lock_absence_sec", 60))
+        )
+        tk.Spinbox(
+            row_abs,
+            from_=15,
+            to=600,
+            increment=15,
+            textvariable=self.absence_sec_var,
+            width=5,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            buttonbackground=BG_INPUT,
+            relief="flat",
+        ).pack(side="left")
+
+        ttk.Button(
+            card2,
+            text="Lưu cài đặt nâng cao",
+            style="Accent.TButton",
+            command=self._save_advanced_settings,
+        ).pack(anchor="w")
+
     def _build_email_tab(self, parent: ttk.Frame) -> None:
         card = ttk.Frame(parent, style="Card.TFrame", padding=14)
         card.pack(fill="both", expand=True, pady=(6, 0))
@@ -629,7 +755,8 @@ class WinFaceUnlockApp(tk.Tk):
         self.face_info_var.set(
             f"Số mẫu khuôn mặt đã đăng ký: {self.engine.enrolled_count()} | AI Anti-Spoofing: Sẵn sàng"
         )
-        self.status_var.set("YuNet + SFace + MiniFASNetV2/V1SE đã sẵn sàng.")
+        self.integrity_var.set(f"HMAC-SHA256: {self.engine.integrity_message}")
+        self.status_var.set("YuNet + SFace + MiniFASNetV2/V1SE + HMAC-SHA256 đã sẵn sàng.")
 
     def _toggle_camera(self) -> None:
         if self.camera_running:
@@ -795,6 +922,17 @@ class WinFaceUnlockApp(tk.Tk):
             self.engine.fas.real_threshold = self.cfg["fas_threshold"]
         self.status_var.set(
             f"Đã lưu cài đặt (Mức bảo mật: {self.cfg['security_level'].upper()}, AI Real >= {self.cfg['fas_threshold']:.2f})."
+        )
+
+    def _save_advanced_settings(self) -> None:
+        self.cfg["optical_flow_antispoof"] = bool(self.opt_flow_var.get())
+        self.cfg["verify_logonui_caller"] = bool(self.verify_logonui_var.get())
+        self.cfg["max_failed_attempts"] = int(self.max_fail_var.get())
+        self.cfg["auto_lock_enabled"] = bool(self.auto_lock_var.get())
+        self.cfg["auto_lock_absence_sec"] = int(self.absence_sec_var.get())
+        save_config(self.cfg)
+        self.status_var.set(
+            f"Đã lưu cài đặt nâng cao (Khóa sau {self.cfg['max_failed_attempts']} lần sai, Auto-Lock: {'BẬT' if self.cfg['auto_lock_enabled'] else 'TẮT'})."
         )
 
     def _save_email_cfg(self) -> None:
