@@ -1,37 +1,49 @@
 r"""
-Background Face Unlock Named Pipe Service for Windows.
+Hardened Background Face Unlock Named Pipe Service for Windows.
 Listens on \\.\pipe\WinFaceUnlockPipe and responds to requests from the
 Windows Credential Provider DLL (LogonUI.exe) and the management GUI.
 
-Protocol (UTF-8, newline-terminated):
+Security features:
+  1. SYSTEM-only enforcement on `SCAN`: verifies the connected pipe client's
+     Windows Token SID via ImpersonateNamedPipeClient + GetTokenInformation.
+     Only NT AUTHORITY\SYSTEM (S-1-5-18, i.e. LogonUI.exe) can receive decrypted
+     credentials. Non-SYSTEM callers are rejected and logged.
+  2. Active 3D Head-Turn Liveness + Passive Anti-Spoofing (streamed to Lock Screen).
+  3. Brute-force Lockout (cooldown after N consecutive failed attempts).
+  4. Security Audit Log + Intruder Snapshot saving on failed/spoof attempts.
+
+Protocol (UTF-8, newline-terminated; SCAN / TEST_SCAN may stream PROGRESS lines first):
   Request:  PING
   Response: PONG
 
   Request:  STATUS
-  Response: STATUS\t<enabled>\t<enrolled_count>\t<has_creds>\t<username>
+  Response: STATUS\t<enabled>\t<enrolled_count>\t<has_creds>\t<username>\t<security_level>
 
   Request:  TEST_SCAN
-  Response: MATCH\t<score>\t<message>   |   FAIL\t<message>
+  Response: [PROGRESS\t<msg>\n]... MATCH\t<score>\t<message>   |   FAIL\t<message>
 
-  Request:  SCAN
-  Response: MATCH\t<domain>\t<username>\t<password>   |   FAIL\t<message>
+  Request:  SCAN   (SYSTEM-only)
+  Response: [PROGRESS\t<msg>\n]... MATCH\t<domain>\t<username>\t<password>   |   FAIL\t<message>
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import datetime
 import logging
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable, Optional
 
-# Ensure sibling imports work regardless of CWD
+import cv2
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import LOG_FILE, PIPE_NAME, ensure_dirs
+from config import AUDIT_LOG_FILE, INTRUDER_DIR, LOG_FILE, PIPE_NAME, ensure_dirs
 from cred_store import load_config, load_credentials
 from face_engine import FaceEngine2D
 
@@ -44,8 +56,11 @@ PIPE_UNLIMITED_INSTANCES = 255
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 ERROR_PIPE_CONNECTED = 535
 SDDL_REVISION_1 = 1
+TOKEN_QUERY = 0x0008
+TOKEN_USER_CLASS = 1
+SYSTEM_SID = "S-1-5-18"
 
-# Allow SYSTEM (LogonUI), Built-in Administrators, and Authenticated Users (GUI test)
+# Allow SYSTEM (LogonUI), Built-in Administrators, and Authenticated Users (for PING/STATUS/TEST_SCAN)
 PIPE_SDDL = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
 
 
@@ -55,6 +70,17 @@ class SECURITY_ATTRIBUTES(ctypes.Structure):
         ("lpSecurityDescriptor", wintypes.LPVOID),
         ("bInheritHandle", wintypes.BOOL),
     ]
+
+
+class SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Sid", wintypes.LPVOID),
+        ("Attributes", wintypes.DWORD),
+    ]
+
+
+class TOKEN_USER(ctypes.Structure):
+    _fields_ = [("User", SID_AND_ATTRIBUTES)]
 
 
 _kernel32 = ctypes.windll.kernel32
@@ -67,6 +93,38 @@ _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
     ctypes.POINTER(wintypes.ULONG),
 ]
 _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+
+_advapi32.ImpersonateNamedPipeClient.argtypes = [wintypes.HANDLE]
+_advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
+
+_advapi32.RevertToSelf.argtypes = []
+_advapi32.RevertToSelf.restype = wintypes.BOOL
+
+_advapi32.OpenThreadToken.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.BOOL,
+    ctypes.POINTER(wintypes.HANDLE),
+]
+_advapi32.OpenThreadToken.restype = wintypes.BOOL
+
+_advapi32.GetTokenInformation.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+_advapi32.ConvertSidToStringSidW.argtypes = [
+    wintypes.LPVOID,
+    ctypes.POINTER(wintypes.LPWSTR),
+]
+_advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+_kernel32.GetCurrentThread.argtypes = []
+_kernel32.GetCurrentThread.restype = wintypes.HANDLE
 
 _kernel32.CreateNamedPipeW.argtypes = [
     wintypes.LPCWSTR,
@@ -114,6 +172,79 @@ _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
 _kernel32.LocalFree.restype = wintypes.HLOCAL
 
 
+def get_pipe_client_sid(pipe_handle: int) -> Optional[str]:
+    """Identify the Windows SID of the connected Named Pipe client."""
+    if not _advapi32.ImpersonateNamedPipeClient(pipe_handle):
+        return None
+    h_token = wintypes.HANDLE()
+    try:
+        ok = _advapi32.OpenThreadToken(
+            _kernel32.GetCurrentThread(),
+            TOKEN_QUERY,
+            True,
+            ctypes.byref(h_token),
+        )
+        if not ok:
+            return None
+        try:
+            needed = wintypes.DWORD(0)
+            _advapi32.GetTokenInformation(
+                h_token, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed)
+            )
+            if needed.value == 0:
+                return None
+            buf = ctypes.create_string_buffer(needed.value)
+            if not _advapi32.GetTokenInformation(
+                h_token, TOKEN_USER_CLASS, buf, needed.value, ctypes.byref(needed)
+            ):
+                return None
+            token_user = ctypes.cast(buf, ctypes.POINTER(TOKEN_USER)).contents
+            str_sid = wintypes.LPWSTR()
+            if not _advapi32.ConvertSidToStringSidW(
+                token_user.User.Sid, ctypes.byref(str_sid)
+            ):
+                return None
+            try:
+                return str_sid.value
+            finally:
+                _kernel32.LocalFree(str_sid)
+        finally:
+            _kernel32.CloseHandle(h_token)
+    finally:
+        _advapi32.RevertToSelf()
+
+
+def write_audit(event: str) -> None:
+    try:
+        ensure_dirs()
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {event}\n")
+    except Exception:
+        pass
+
+
+def save_intruder_snapshot(frame_bgr, reason: str) -> Optional[Path]:
+    if frame_bgr is None:
+        return None
+    try:
+        ensure_dirs()
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = INTRUDER_DIR / f"failed_{ts}.jpg"
+        cv2.imwrite(str(out_path), frame_bgr)
+        # Keep only the latest 30 snapshots to avoid filling disk
+        snaps = sorted(INTRUDER_DIR.glob("failed_*.jpg"))
+        for old in snaps[:-30]:
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        write_audit(f"INTRUDER_SNAPSHOT saved={out_path.name} reason={reason}")
+        return out_path
+    except Exception:
+        return None
+
+
 def setup_logging() -> logging.Logger:
     ensure_dirs()
     logger = logging.getLogger("WinFaceService")
@@ -136,8 +267,12 @@ class FaceUnlockService:
         self.logger = logger
         self.stop_event = threading.Event()
         self.scan_lock = threading.Lock()
+        self.failed_attempts = 0
+        self.lockout_until = 0.0
         cfg = load_config()
-        self.engine = FaceEngine2D(cosine_threshold=float(cfg.get("cosine_threshold", 0.40)))
+        self.engine = FaceEngine2D(
+            cosine_threshold=float(cfg.get("cosine_threshold", 0.45))
+        )
 
     def _create_pipe(self) -> tuple[int, wintypes.LPVOID]:
         sd = wintypes.LPVOID()
@@ -167,9 +302,20 @@ class FaceUnlockService:
             raise OSError(f"CreateNamedPipeW failed: {ctypes.GetLastError()}")
         return handle, sd
 
-    def _handle_command(self, cmd: str) -> str:
+    def _send_line(self, handle: int, line: str) -> None:
+        data = (line.replace("\r", "").replace("\n", " ") + "\n").encode("utf-8")
+        written = wintypes.DWORD(0)
+        _kernel32.WriteFile(handle, data, len(data), ctypes.byref(written), None)
+        _kernel32.FlushFileBuffers(handle)
+
+    def _handle_command(
+        self,
+        cmd: str,
+        client_sid: Optional[str],
+        send_progress: Callable[[str], None],
+    ) -> str:
         cmd = cmd.strip().upper()
-        self.logger.info("Received command: %s", cmd)
+        self.logger.info("Received command: %s (client_sid=%s)", cmd, client_sid)
 
         if cmd == "PING":
             return "PONG"
@@ -186,9 +332,26 @@ class FaceUnlockService:
             count = str(self.engine.enrolled_count())
             has_c = "1" if creds else "0"
             user = creds["username"] if creds else ""
-            return f"STATUS\t{enabled}\t{count}\t{has_c}\t{user}"
+            sec_level = str(cfg.get("security_level", "high"))
+            return f"STATUS\t{enabled}\t{count}\t{has_c}\t{user}\t{sec_level}"
 
         if cmd in ("SCAN", "TEST_SCAN"):
+            # Security Gate 1: Only NT AUTHORITY\SYSTEM (LogonUI.exe) may call SCAN
+            if cmd == "SCAN" and client_sid != SYSTEM_SID:
+                msg = (
+                    f"UNAUTHORIZED_SCAN blocked from client_sid={client_sid} "
+                    "(expected SYSTEM S-1-5-18)"
+                )
+                self.logger.warning(msg)
+                write_audit(msg)
+                return "FAIL\tTừ chối truy cập: lệnh SCAN chỉ dành cho tiến trình hệ thống Windows"
+
+            # Security Gate 2: Brute-force Lockout check
+            now = time.monotonic()
+            if cmd == "SCAN" and now < self.lockout_until:
+                remain = int(self.lockout_until - now) + 1
+                return f"FAIL\tTạm khóa mở khóa khuôn mặt ({remain}s) do thử sai nhiều lần. Hãy dùng mật khẩu."
+
             if not self.scan_lock.acquire(blocking=False):
                 return "FAIL\tĐang có một phiên quét khuôn mặt khác đang chạy"
             try:
@@ -196,20 +359,53 @@ class FaceUnlockService:
                 if not cfg.get("enabled", True) and cmd == "SCAN":
                     return "FAIL\tTính năng mở khóa khuôn mặt đang tắt"
 
-                self.engine.cosine_threshold = float(cfg.get("cosine_threshold", 0.40))
+                sec_level = str(cfg.get("security_level", "high"))
+                self.engine.cosine_threshold = float(cfg.get("cosine_threshold", 0.45))
+
                 res = self.engine.scan_webcam_for_match(
                     camera_index=int(cfg.get("camera_index", 0)),
-                    timeout_sec=float(cfg.get("scan_timeout_sec", 8.0)),
+                    timeout_sec=float(cfg.get("scan_timeout_sec", 12.0)),
                     required_consecutive=int(cfg.get("required_consecutive_matches", 2)),
+                    security_level=sec_level,
+                    progress_cb=send_progress,
                 )
                 self.logger.info(
-                    "Scan finished: matched=%s score=%.3f msg=%s",
+                    "Scan finished: cmd=%s level=%s matched=%s score=%.3f spoof=%s msg=%s",
+                    cmd,
+                    sec_level,
                     res.matched,
                     res.score,
+                    res.spoof_suspected,
                     res.message,
                 )
+
                 if not res.matched:
+                    if cmd == "SCAN":
+                        self.failed_attempts += 1
+                        write_audit(
+                            f"UNLOCK_FAILED attempt={self.failed_attempts} "
+                            f"score={res.score:.3f} spoof={res.spoof_suspected} msg={res.message}"
+                        )
+                        if cfg.get("save_intruder_photo", True) and res.snapshot_bgr is not None:
+                            save_intruder_snapshot(res.snapshot_bgr, res.message)
+
+                        max_fail = int(cfg.get("max_failed_attempts", 5))
+                        lock_sec = int(cfg.get("lockout_seconds", 60))
+                        if self.failed_attempts >= max_fail:
+                            self.lockout_until = time.monotonic() + lock_sec
+                            self.failed_attempts = 0
+                            write_audit(f"LOCKOUT_TRIGGERED duration={lock_sec}s")
+                            return (
+                                f"FAIL\tĐã tạm khóa Face Unlock {lock_sec}s do thử sai {max_fail} lần. "
+                                "Hãy dùng mật khẩu."
+                            )
                     return f"FAIL\t{res.message}"
+
+                # Matched! Reset failure counter
+                if cmd == "SCAN":
+                    self.failed_attempts = 0
+                    self.lockout_until = 0.0
+                    write_audit(f"UNLOCK_SUCCESS level={sec_level} score={res.score:.3f}")
 
                 if cmd == "TEST_SCAN":
                     return f"MATCH\t{res.score:.3f}\t{res.message}"
@@ -238,14 +434,14 @@ class FaceUnlockService:
                 handle, buf, 1024, ctypes.byref(bytes_read), None
             )
             if ok and bytes_read.value > 0:
+                client_sid = get_pipe_client_sid(handle)
                 request = buf.raw[: bytes_read.value].decode("utf-8", errors="ignore")
-                response = self._handle_command(request) + "\n"
-                resp_bytes = response.encode("utf-8")
-                written = wintypes.DWORD(0)
-                _kernel32.WriteFile(
-                    handle, resp_bytes, len(resp_bytes), ctypes.byref(written), None
-                )
-                _kernel32.FlushFileBuffers(handle)
+
+                def send_progress(msg: str) -> None:
+                    self._send_line(handle, f"PROGRESS\t{msg}")
+
+                response = self._handle_command(request, client_sid, send_progress)
+                self._send_line(handle, response)
         except Exception:
             self.logger.exception("Error serving pipe client")
         finally:
@@ -254,7 +450,7 @@ class FaceUnlockService:
             _kernel32.LocalFree(sd)
 
     def run_forever(self) -> None:
-        self.logger.info("WinFaceUnlock Service starting on %s", PIPE_NAME)
+        self.logger.info("WinFaceUnlock Hardened Service starting on %s", PIPE_NAME)
         while not self.stop_event.is_set():
             try:
                 handle, sd = self._create_pipe()

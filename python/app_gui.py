@@ -22,7 +22,7 @@ from PIL import Image, ImageTk
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import PROJECT_DIR
+from config import INTRUDER_DIR, PROJECT_DIR, ensure_dirs
 from cred_store import (
     clear_credentials,
     has_credentials,
@@ -48,9 +48,9 @@ WARNING = "#f59e0b"
 class WinFaceUnlockApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("WinFaceUnlock — Mở khóa Windows bằng khuôn mặt 2D")
-        self.geometry("1060x740")
-        self.minsize(980, 680)
+        self.title("WinFaceUnlock — Mở khóa Windows bằng khuôn mặt 2D (Bảo mật cao)")
+        self.geometry("1080x780")
+        self.minsize(1000, 720)
         self.configure(bg=BG_DARK)
 
         self.cfg = load_config()
@@ -307,19 +307,42 @@ class WinFaceUnlockApp(tk.Tk):
             command=self._clear_creds,
         ).pack(side="left")
 
-        # Card 2: Recognition Settings
+        # Card 2: Recognition & Security Settings
         cfg_card = ttk.Frame(right_col, style="Card.TFrame", padding=14)
         cfg_card.pack(fill="x", pady=(0, 12))
         ttk.Label(
-            cfg_card, text="2. Cài đặt nhận diện 2D", style="CardTitle.TLabel"
+            cfg_card, text="2. Cài đặt nhận diện & Bảo mật chống giả mạo", style="CardTitle.TLabel"
         ).pack(anchor="w", pady=(0, 6))
 
         sgrid = ttk.Frame(cfg_card, style="Card.TFrame")
         sgrid.pack(fill="x")
         sgrid.columnconfigure(1, weight=1)
 
-        ttk.Label(sgrid, text="Camera Index:", style="Card.TLabel").grid(
+        self._sec_map = {
+            "Cao (Khuyên dùng) — Quay đầu 3D ngẫu nhiên": "high",
+            "Rất cao — Liveness chặt + Chống giả mạo mạnh": "strict",
+            "Cơ bản — Chỉ so khớp 2D nhanh": "basic",
+        }
+        self._sec_rev = {v: k for k, v in self._sec_map.items()}
+        cur_sec = str(self.cfg.get("security_level", "high"))
+
+        ttk.Label(sgrid, text="Mức bảo mật:", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", pady=3, padx=(0, 8)
+        )
+        self.sec_level_var = tk.StringVar(
+            value=self._sec_rev.get(cur_sec, self._sec_rev["high"])
+        )
+        sec_cb = ttk.Combobox(
+            sgrid,
+            textvariable=self.sec_level_var,
+            values=list(self._sec_map.keys()),
+            state="readonly",
+            font=("Segoe UI", 9),
+        )
+        sec_cb.grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(sgrid, text="Camera Index:", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=3, padx=(0, 8)
         )
         self.cam_idx_var = tk.IntVar(value=int(self.cfg.get("camera_index", 0)))
         tk.Spinbox(
@@ -332,14 +355,14 @@ class WinFaceUnlockApp(tk.Tk):
             fg=FG_TEXT,
             buttonbackground=BG_INPUT,
             relief="flat",
-        ).grid(row=0, column=1, sticky="w", pady=3)
+        ).grid(row=1, column=1, sticky="w", pady=3)
 
         ttk.Label(sgrid, text="Ngưỡng khớp:", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=3, padx=(0, 8)
+            row=2, column=0, sticky="w", pady=3, padx=(0, 8)
         )
-        self.thresh_var = tk.DoubleVar(value=float(self.cfg.get("cosine_threshold", 0.40)))
+        self.thresh_var = tk.DoubleVar(value=float(self.cfg.get("cosine_threshold", 0.45)))
         thresh_row = ttk.Frame(sgrid, style="Card.TFrame")
-        thresh_row.grid(row=1, column=1, sticky="ew", pady=3)
+        thresh_row.grid(row=2, column=1, sticky="ew", pady=3)
         ttk.Scale(
             thresh_row,
             from_=0.30,
@@ -355,13 +378,13 @@ class WinFaceUnlockApp(tk.Tk):
         self.thresh_lbl.pack(side="right", padx=(6, 0))
 
         ttk.Label(sgrid, text="Timeout quét (s):", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", pady=3, padx=(0, 8)
+            row=3, column=0, sticky="w", pady=3, padx=(0, 8)
         )
-        self.timeout_var = tk.DoubleVar(value=float(self.cfg.get("scan_timeout_sec", 8.0)))
+        self.timeout_var = tk.DoubleVar(value=float(self.cfg.get("scan_timeout_sec", 12.0)))
         tk.Spinbox(
             sgrid,
-            from_=3,
-            to=20,
+            from_=5,
+            to=25,
             increment=1,
             textvariable=self.timeout_var,
             width=6,
@@ -369,7 +392,7 @@ class WinFaceUnlockApp(tk.Tk):
             fg=FG_TEXT,
             buttonbackground=BG_INPUT,
             relief="flat",
-        ).grid(row=2, column=1, sticky="w", pady=3)
+        ).grid(row=3, column=1, sticky="w", pady=3)
 
         self.enabled_var = tk.BooleanVar(value=bool(self.cfg.get("enabled", True)))
         tk.Checkbutton(
@@ -382,14 +405,37 @@ class WinFaceUnlockApp(tk.Tk):
             activebackground=BG_CARD,
             activeforeground=FG_TEXT,
             font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(6, 6))
+        ).pack(anchor="w", pady=(4, 0))
 
-        ttk.Button(
+        self.intruder_var = tk.BooleanVar(
+            value=bool(self.cfg.get("save_intruder_photo", True))
+        )
+        tk.Checkbutton(
             cfg_card,
+            text="Lưu ảnh cảnh báo khi mở khóa sai / nghi ngờ giả mạo",
+            variable=self.intruder_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(0, 6))
+
+        cfg_btns = ttk.Frame(cfg_card, style="Card.TFrame")
+        cfg_btns.pack(fill="x")
+        ttk.Button(
+            cfg_btns,
             text="Lưu cài đặt",
             style="Secondary.TButton",
             command=self._save_settings,
-        ).pack(anchor="w")
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            cfg_btns,
+            text="Xem ảnh cảnh báo",
+            style="Secondary.TButton",
+            command=self._open_intruder_folder,
+        ).pack(side="left")
 
         # Card 3: Lock Screen Provider Integration
         sys_card = ttk.Frame(right_col, style="Card.TFrame", padding=14)
@@ -590,14 +636,22 @@ class WinFaceUnlockApp(tk.Tk):
             self.status_var.set("Đã xóa thông tin đăng nhập.")
 
     def _save_settings(self) -> None:
+        self.cfg["security_level"] = self._sec_map.get(self.sec_level_var.get(), "high")
         self.cfg["camera_index"] = int(self.cam_idx_var.get())
         self.cfg["cosine_threshold"] = round(float(self.thresh_var.get()), 2)
         self.cfg["scan_timeout_sec"] = float(self.timeout_var.get())
         self.cfg["enabled"] = bool(self.enabled_var.get())
+        self.cfg["save_intruder_photo"] = bool(self.intruder_var.get())
         save_config(self.cfg)
         if self.engine is not None:
             self.engine.cosine_threshold = self.cfg["cosine_threshold"]
-        self.status_var.set("Đã lưu cài đặt nhận diện.")
+        self.status_var.set(
+            f"Đã lưu cài đặt (Mức bảo mật: {self.cfg['security_level'].upper()})."
+        )
+
+    def _open_intruder_folder(self) -> None:
+        ensure_dirs()
+        os.startfile(str(INTRUDER_DIR))
 
     def _refresh_service_status(self) -> None:
         def _check():
@@ -627,7 +681,11 @@ class WinFaceUnlockApp(tk.Tk):
 
         def _worker():
             try:
-                resp = send_pipe_command("TEST_SCAN")
+                def _on_progress(msg: str) -> None:
+                    self.after(0, lambda m=msg: self.status_var.set(f"[TEST_SCAN] {m}"))
+                    self.after(0, lambda m=msg: self.video_label.config(text=f"Đang kiểm thử bảo mật...\n\n{m}"))
+
+                resp = send_pipe_command("TEST_SCAN", progress_cb=_on_progress)
                 self.after(0, lambda: self._on_test_scan_done(resp, was_running))
             except Exception as exc:
                 self.after(

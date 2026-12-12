@@ -53,6 +53,13 @@ $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
+# 5. Harden ACL on credentials.dat (SYSTEM and Administrators only)
+$CredPath = Join-Path $env:ProgramData "WinFaceUnlock\credentials.dat"
+if (Test-Path $CredPath) {
+    Write-Host "[5/5] Khoa quyen truy cap file mat khau DPAPI (chi SYSTEM & Administrators)..."
+    icacls $CredPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
+}
+
 Write-Host ""
 Write-Host "HOAN TAT CAI DAT!" -ForegroundColor Green
 Write-Host "- Ban co the nhan Win + L de thu man hinh khoa (chon Sign-in options -> Face Unlock)."

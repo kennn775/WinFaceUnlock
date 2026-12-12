@@ -364,21 +364,41 @@ void CWinFaceCredential::RunScan() {
     DWORD written = 0;
     BOOL okWrite = WriteFile(hPipe, cmd, (DWORD)strlen(cmd), &written, nullptr);
 
-    std::string response;
+    std::string finalLine;
     if (okWrite) {
+        std::string accum;
         char buf[4096];
         DWORD readBytes = 0;
-        if (ReadFile(hPipe, buf, sizeof(buf) - 1, &readBytes, nullptr) && readBytes > 0) {
-            buf[readBytes] = '\0';
-            response.assign(buf, readBytes);
-            while (!response.empty() && (response.back() == '\n' || response.back() == '\r')) {
-                response.pop_back();
+        bool done = false;
+        while (!done && ReadFile(hPipe, buf, sizeof(buf) - 1, &readBytes, nullptr) && readBytes > 0) {
+            accum.append(buf, readBytes);
+            size_t nlPos = 0;
+            while ((nlPos = accum.find('\n')) != std::string::npos) {
+                std::string line = accum.substr(0, nlPos);
+                accum.erase(0, nlPos + 1);
+                while (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (line.empty()) continue;
+
+                const std::string progPrefix = "PROGRESS\t";
+                if (line.rfind(progPrefix, 0) == 0) {
+                    UpdateStatusText(Utf8ToWide(line.substr(progPrefix.size())));
+                } else {
+                    finalLine = std::move(line);
+                    done = true;
+                    break;
+                }
             }
         }
+        if (!accum.empty()) {
+            SecureZeroMemory(&accum[0], accum.size());
+        }
+        SecureZeroMemory(buf, sizeof(buf));
     }
     CloseHandle(hPipe);
 
-    auto parts = SplitTab(response);
+    auto parts = SplitTab(finalLine);
     if (parts.size() >= 4 && parts[0] == "MATCH") {
         EnterCriticalSection(&m_cs);
         m_domain = Utf8ToWide(parts[1]);
@@ -392,11 +412,11 @@ void CWinFaceCredential::RunScan() {
         if (!parts[3].empty()) {
             SecureZeroMemory(&parts[3][0], parts[3].size());
         }
-        if (!response.empty()) {
-            SecureZeroMemory(&response[0], response.size());
+        if (!finalLine.empty()) {
+            SecureZeroMemory(&finalLine[0], finalLine.size());
         }
 
-        UpdateStatusText(L"Đã nhận diện khuôn mặt! Đang mở khóa...");
+        UpdateStatusText(L"Đã xác thực người thật! Đang mở khóa...");
         if (m_pProvider) {
             m_pProvider->NotifyCredentialsChanged();
         }
